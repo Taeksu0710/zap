@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// folder, scattered across the scan instead of a single upfront choice.
     /// Granting Full Disk Access once eliminates all of those individually.
     ///
-    /// Shown at most once: if the user dismisses with "Not Now", re-showing
+    /// Shown at most once: if the user dismisses with "나중에", re-showing
     /// this on every single launch until they grant it would be exactly the
     /// kind of repeated-interruption annoyance it exists to prevent.
     private func offerFullDiskAccessIfNeeded() {
@@ -39,15 +39,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(true, forKey: Self.didOfferFDADefaultsKey)
 
         let alert = NSAlert()
-        alert.messageText = "Full Disk Access Recommended"
+        alert.messageText = "전체 디스크 접근 권한 안내"
         alert.informativeText = """
-            Zap scans your whole home folder, including Desktop, Documents, Downloads, and other protected locations. Without Full Disk Access, macOS will ask for permission separately for each one as scanning reaches it.
+            Zap은 기본적으로 홈 폴더를 검색합니다. 데스크탑, 문서, 다운로드 등 일부 폴더는 별도의 접근 권한이 필요할 수 있습니다.
 
-            Grant Full Disk Access once to skip all of those individual prompts. After granting, relaunch Zap.
+            전체 디스크 접근을 허용하려면 시스템 설정에서 Zap을 추가한 뒤 앱을 다시 실행하세요. 권한 없이도 읽을 수 있는 폴더는 검색됩니다.
             """
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Not Now")
+        alert.addButton(withTitle: "시스템 설정 열기")
+        alert.addButton(withTitle: "나중에")
 
         if alert.runModal() == .alertFirstButtonReturn {
             NSWorkspace.shared.open(

@@ -34,6 +34,31 @@ public enum Scanner {
         "Library", ".Trash", ".cache", "__pycache__", ".venv",
     ]
 
+    public static func normalizedRoot(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        // Foundation can shorten /private/var to /var, whereas FSEvents
+        // delivers the physical path. Resolve the longest existing ancestor
+        // for directories which have already disappeared.
+        var url = URL(fileURLWithPath: expanded, isDirectory: true)
+        var missing: [String] = []
+        while true {
+            if let resolved = realpath(url.path, nil) {
+                defer { free(resolved) }
+                let base = String(cString: resolved)
+                let suffix = missing.reversed().joined(separator: "/")
+                let full = suffix.isEmpty ? base : (base == "/" ? "/" : base + "/") + suffix
+                return full.precomposedStringWithCanonicalMapping
+            }
+            if url.path == "/" { return "/" }
+            missing.append(url.lastPathComponent)
+            url.deleteLastPathComponent()
+        }
+    }
+
+    static func contains(_ path: String, in root: String) -> Bool {
+        path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+    }
+
     /// True if `path` (scanned from `root`) is one a normal `scan()` would
     /// never have descended into — e.g. anything under `~/Library`
     /// (including other apps' `Containers`/`Application Support` data).
@@ -95,6 +120,7 @@ public enum Scanner {
         concurrency: Int = ProcessInfo.processInfo.activeProcessorCount,
         skipPaths: Set<String> = defaultSkipPaths,
         skipDirectoryNames: Set<String> = defaultSkipDirectoryNames,
+        onError: @escaping @Sendable (String, Int32) -> Void = { _, _ in },
         onEntries: @escaping @Sendable ([FileEntry]) -> Void
     ) {
         let queue = DirectoryQueue(initial: [root])
@@ -106,20 +132,25 @@ public enum Scanner {
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { group.leave() }
                 while let dir = queue.pop() {
-                    if skipPaths.contains(dir) {
+                    if dir != root && skipPaths.contains(dir) {
                         queue.pushChildrenAndComplete([])
                         continue
                     }
 
                     var batch: [FileEntry] = []
                     var subdirs: [String] = []
-                    ScannerWorker.scanOneDirectory(dir) { entry in
+                    let error = ScannerWorker.scanOneDirectory(dir) { entry in
                         batch.append(entry)
                         if entry.isDirectory && !skipDirectoryNames.contains(entry.name) {
                             subdirs.append(entry.fullPath)
                         }
                     }
 
+                    if error != 0 {
+                        onError(dir, error)
+                        queue.pushChildrenAndComplete([])
+                        continue
+                    }
                     if !batch.isEmpty {
                         onEntries(batch)
                     }

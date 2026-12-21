@@ -20,6 +20,10 @@ func makeFixture() throws -> URL {
 @main
 struct FindFastTests {
     static func main() async {
+        if CommandLine.arguments.contains("--benchmark") {
+            do { try await benchmark() } catch { print(error); exit(1) }
+            return
+        }
         let check = Check()
 
         check.suite("HangulDecomposer") {
@@ -314,13 +318,14 @@ struct FindFastTests {
 
             let store = IndexStore()
             _ = await store.build(root: dir.path)
-            await store.startWatching(root: dir.path)
+            check.isTrue(await store.startWatching(root: dir.path), "startWatching")
 
             try "x".write(to: dir.appendingPathComponent("실시간파일.txt"), atomically: true, encoding: .utf8)
 
-            // FSEvents' own coalescing latency is 1.5s (see Watcher.swift) —
-            // give real wall-clock margin rather than racing it.
-            try await Task.sleep(nanoseconds: 3_000_000_000)
+            for _ in 0..<60 {
+                if await store.entryCount == 8 { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
 
             let found = await store.search(QueryParser.parse("실시간"))
             check.equal(found.map(\.name), ["실시간파일.txt"], "liveWatchingPicksUpNewFile")
@@ -328,6 +333,7 @@ struct FindFastTests {
             await store.stopWatching()
         }
 
+        await regressionChecks(check)
         let ok = check.report()
         exit(ok ? 0 : 1)
     }

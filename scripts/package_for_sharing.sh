@@ -7,10 +7,7 @@
 # bundle's extended attributes and code signature; `ditto -c -k` is Apple's
 # own recommended way to zip an .app while preserving both.
 #
-# The app is still only ad-hoc signed (no Apple Developer Program account),
-# so recipients will see a Gatekeeper "unidentified developer" warning on
-# first launch — see dist/HOW_TO_OPEN.txt (included in the zip) for the
-# one-time workaround they need to click through.
+# Include the launch guide and license alongside the signed bundle.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,28 +25,37 @@ fi
 
 mkdir -p "$DIST_DIR"
 ZIP_PATH="$DIST_DIR/$APP_NAME.zip"
-rm -f "$ZIP_PATH"
+STAGE="$(mktemp -d "$DIST_DIR/.zap-package.XXXXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir "$STAGE/files"
+ditto "$SRC" "$STAGE/files/$APP_NAME.app"
+cp "$ROOT_DIR/LICENSE" "$STAGE/files/LICENSE"
 
-echo "==> zipping (ditto, preserves code signature + resource forks)"
-ditto -c -k --sequesterRsrc --keepParent "$SRC" "$ZIP_PATH"
+cat > "$STAGE/files/HOW_TO_OPEN.txt" << 'EOF'
+Zap 실행 안내
 
-cat > "$DIST_DIR/HOW_TO_OPEN.txt" << 'EOF'
-Zap 실행이 안 되고 "확인되지 않은 개발자" 또는 "손상되었습니다" 경고가 뜨나요?
+1. Zap.zip의 압축을 풀고 기존 Zap이 실행 중이면 종료합니다.
+2. Zap.app을 응용 프로그램 폴더에 옮겨 실행합니다.
+3. 첫 실행 시 검색할 폴더를 선택합니다. 기본값은 홈 폴더입니다.
+   구버전에서 업데이트한 경우 인덱스를 한 번 다시 만듭니다.
+4. 검색창에 파일명이나 초성(ㄴㄴ), 확장자(*.pdf), 조합(보고서 ext:pdf)을 입력합니다.
+   결과를 더블클릭하면 해당 파일이 열립니다.
 
-Apple 개발자 등록(유료) 없이 만든 앱이라 macOS Gatekeeper가 기본적으로 막습니다.
-딱 한 번만 아래처럼 해주시면 이후로는 평소처럼 더블클릭으로 바로 실행됩니다.
+이 앱은 로컬 서명만 적용했으며 Apple 공증을 받지 않았습니다.
+macOS가 개발자를 확인할 수 없다고 표시하면 다운로드 출처를 확인하세요.
+신뢰할 수 있는 앱에 한해 시스템 설정의 개인정보 보호 및 보안에서 열기를 승인할 수 있습니다.
+손상 경고가 표시되면 실행하지 말고 GitHub 릴리스의 파일을 다시 내려받으세요.
 
-1. Zap.zip의 압축을 풀어 Zap.app을 Applications 폴더로 옮깁니다.
-2. Zap.app을 더블클릭 (바로 막히는 게 정상입니다) — 또는 처음부터:
-   Finder에서 Zap.app을 "control(⌃)+클릭" → "열기" 선택 → 열기 확인
-3. 그래도 안 되면: 시스템 설정 > 개인정보 보호 및 보안 (Privacy & Security)으로 이동해
-   아래쪽에 "Zap"이 차단되었다는 안내가 보이면 "확인 없이 열기(Open Anyway)" 클릭.
-4. 한 번 허용하면 그 다음부터는 경고 없이 바로 실행됩니다.
-
-참고: 이 앱은 홈 폴더 전체를 검색 대상으로 스캔합니다. 실행 중 "다른 폴더에
-접근하려고 합니다" 같은 권한 팝업이 뜨면 허용해주세요 — 검색 기능에 필요합니다.
+전체 디스크 접근 권한은 선택 사항입니다. 읽을 수 없는 폴더는 검색에서 누락될 수 있습니다.
+배포 주소  https://github.com/Taeksu0710/zap/releases
 EOF
 
-echo "==> done:"
-echo "    $ZIP_PATH"
-echo "    $DIST_DIR/HOW_TO_OPEN.txt (zip과 같이 전달하세요)"
+ditto -c -k --sequesterRsrc "$STAGE/files" "$STAGE/$APP_NAME.zip"
+ditto -x -k "$STAGE/$APP_NAME.zip" "$STAGE/check"
+codesign --verify --deep --strict "$STAGE/check/$APP_NAME.app"
+cmp "$ROOT_DIR/LICENSE" "$STAGE/check/LICENSE"
+cmp "$STAGE/files/HOW_TO_OPEN.txt" "$STAGE/check/HOW_TO_OPEN.txt"
+cp "$STAGE/files/HOW_TO_OPEN.txt" "$DIST_DIR/HOW_TO_OPEN.txt"
+mv "$STAGE/$APP_NAME.zip" "$ZIP_PATH"
+(cd "$DIST_DIR" && shasum -a 256 "$APP_NAME.zip" > "$APP_NAME.zip.sha256")
+echo "==> done: $ZIP_PATH"

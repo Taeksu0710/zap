@@ -33,6 +33,9 @@ struct BuiltIndex {
     var crtimes: [Int64]
     var fileIDs: [UInt64]
     var trigramIndex: [UInt32: [UInt32]]
+    var extensions: [String]
+    var extensionIndex: [String: [UInt32]]
+    var jamoIndex: [UInt64: [UInt32]]
     // Entry indices sorted by mtime descending (most-recent-first). Built once
     // at index build time; used by the search fast path to iterate matches in
     // mtime order without a separate sort step.
@@ -46,7 +49,7 @@ struct BuiltIndex {
         jamoBuffer: [], jamoOffsets: [], jamoLengths: [],
         parentIndices: [], parentPaths: [],
         isDirectory: [], sizes: [], mtimes: [], crtimes: [], fileIDs: [],
-        trigramIndex: [:], mtimeSortedIndices: []
+        trigramIndex: [:], extensions: [], extensionIndex: [:], jamoIndex: [:], mtimeSortedIndices: []
     )
 }
 
@@ -56,10 +59,13 @@ final class IndexBuilder: @unchecked Sendable {
     private let lock = NSLock()
     private var records: [FileEntry] = []
 
-    func add(_ batch: [FileEntry]) {
+    @discardableResult
+    func add(_ batch: [FileEntry]) -> Int? {
         lock.lock()
+        defer { lock.unlock() }
+        let before = records.count
         records.append(contentsOf: batch)
-        lock.unlock()
+        return before / 5000 != records.count / 5000 ? records.count : nil
     }
 
     /// Returns a copy of the entries accumulated so far without clearing
@@ -98,6 +104,8 @@ final class IndexBuilder: @unchecked Sendable {
         var mtimes: [Int64] = []
         var crtimes: [Int64] = []
         var fileIDs: [UInt64] = []
+        var extensions: [String] = []
+        var jamoKeys: [[UInt64]] = []
         var localParentIndices: [UInt32] = []  // index into localParentPaths
         var localParentPaths: [String] = []
         // Posting lists use LOCAL entry indices (0..<shard.count) — remapped
@@ -179,6 +187,8 @@ final class IndexBuilder: @unchecked Sendable {
             result.nameBuffer.append(contentsOf: nameBytes)
 
             let jamoString = HangulDecomposer.choseong(rec.name)
+            result.jamoKeys.append(HangulDecomposer.indexKeys(jamoString))
+            result.extensions.append((rec.name as NSString).pathExtension.lowercased())
             let jamoBytes = Array(jamoString.utf8)
             result.jamoOffsets.append(UInt32(result.jamoBuffer.count))
             result.jamoLengths.append(UInt16(min(jamoBytes.count, Int(UInt16.max))))
@@ -308,7 +318,22 @@ final class IndexBuilder: @unchecked Sendable {
             entryBase += UInt32(shard.isDirectory.count)
         }
 
-        let mtimeSortedIndices = (0..<UInt32(totalCount)).sorted { mtimes[Int($1)] < mtimes[Int($0)] }
+        let extensions = shards.flatMap(\.extensions)
+        let keys = shards.flatMap(\.jamoKeys)
+        let mtimeSortedIndices = (0..<UInt32(totalCount)).sorted { a, b in
+            let i = Int(a), j = Int(b)
+            if mtimes[i] != mtimes[j] { return mtimes[i] > mtimes[j] }
+            return pathPrecedes(i, j, names: nameBuffer, offsets: nameOffsets, lengths: nameLengths,
+                                parents: parentPaths, parentIndices: parentIndices)
+        }
+        // Preserve time order within postings so a limited query can stop early.
+        var extensionIndex: [String: [UInt32]] = [:]
+        var jamoIndex: [UInt64: [UInt32]] = [:]
+        for id in mtimeSortedIndices {
+            let i = Int(id)
+            if !extensions[i].isEmpty { extensionIndex[extensions[i], default: []].append(id) }
+            for key in keys[i] { jamoIndex[key, default: []].append(id) }
+        }
 
         return BuiltIndex(
             nameBuffer: nameBuffer, nameOffsets: nameOffsets, nameLengths: nameLengths,
@@ -316,7 +341,18 @@ final class IndexBuilder: @unchecked Sendable {
             jamoBuffer: jamoBuffer, jamoOffsets: jamoOffsets, jamoLengths: jamoLengths,
             parentIndices: parentIndices, parentPaths: parentPaths,
             isDirectory: isDirectory, sizes: sizes, mtimes: mtimes, crtimes: crtimes, fileIDs: fileIDs,
-            trigramIndex: trigramIndex, mtimeSortedIndices: mtimeSortedIndices
+            trigramIndex: trigramIndex, extensions: extensions, extensionIndex: extensionIndex,
+            jamoIndex: jamoIndex, mtimeSortedIndices: mtimeSortedIndices
         )
     }
+}
+
+// A stable tie-breaker, independent of scan scheduling and dictionary order.
+func pathPrecedes(_ i: Int, _ j: Int, names: [UInt8], offsets: [UInt32], lengths: [UInt16],
+                  parents: [String], parentIndices: [UInt32]) -> Bool {
+    let a = Int(offsets[i]), b = Int(offsets[j])
+    let lhs = names[a..<(a + Int(lengths[i]))]
+    let rhs = names[b..<(b + Int(lengths[j]))]
+    if !lhs.elementsEqual(rhs) { return lhs.lexicographicallyPrecedes(rhs) }
+    return parents[Int(parentIndices[i])] < parents[Int(parentIndices[j])]
 }

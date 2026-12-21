@@ -9,8 +9,8 @@
 # the user already gave. Signing with a certificate instead anchors identity
 # to the certificate itself (stable across rebuilds), so FDA grants survive.
 #
-# Run this once per machine. build_app.sh auto-detects the certificate and
-# uses it; if it's missing, build_app.sh falls back to ad-hoc with a warning.
+# Experimental only. build_app.sh always uses ad-hoc signing.
+# Creating this certificate does not change the app build configuration.
 set -euo pipefail
 
 CERT_NAME="Zap Dev Signing"
@@ -71,4 +71,4 @@ security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$WORK_DIR/cer
   echo "You can trust it manually in Keychain Access: find \"$CERT_NAME\", expand Trust, set Code Signing to Always Trust." >&2
 }
 
-echo "==> done. scripts/build_app.sh will now sign with \"$CERT_NAME\" instead of ad-hoc."
+echo "==> certificate created. The app build still uses ad-hoc signing."

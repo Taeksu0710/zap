@@ -1,4 +1,5 @@
 import Foundation
+import CoreServices
 
 public enum IndexFileError: Error, CustomStringConvertible, Sendable {
     case notFound
@@ -38,16 +39,17 @@ public enum IndexFileError: Error, CustomStringConvertible, Sendable {
 ///     10  2   flags: UInt16 (reserved, 0)
 ///     12  4   entryCount: UInt32
 ///     16  4   parentCount: UInt32
-///     20  8   entryBlockOffset: UInt64 (always 512)
+///     20  8   entryBlockOffset: UInt64 (512 + root length)
 ///     28  8   parentTableOffset: UInt64
 ///     36  8   nameDataOffset: UInt64
 ///     44  8   nameDataLength: UInt64
 ///     52  8   savedEventID: UInt64
 ///     60  8   savedAt: Int64 (unix epoch seconds)
 ///     68  16  volumeUUID: 16 raw bytes
-///     84  256 scanRoot: NUL-terminated UTF-8, zero-padded
-///     340 172 reserved (zero)
-///   Entry block (entryCount * 44 bytes, immediately after header):
+///     84  4   scanRoot UTF-8 byte length
+///     88  424 reserved (zero)
+///   Scan root UTF-8 bytes
+///   Entry block (entryCount * 44 bytes):
 ///     0  8  fileID: UInt64
 ///     8  8  mtime: Int64
 ///     16 8  crtime: Int64 (creation/birth time)
@@ -62,13 +64,11 @@ public enum IndexFileError: Error, CustomStringConvertible, Sendable {
 ///   Name data blob (immediately after parent table):
 ///     concatenated UTF-8 name bytes, referenced by nameOffset/nameLength
 public enum IndexFile {
-    public static let formatVersion: UInt16 = 2
+    public static let formatVersion: UInt16 = 3
 
     private static let magic: [UInt8] = [0x46, 0x46, 0x41, 0x53, 0x54, 0x01, 0x00, 0x00] // "FFAST" + 0x01 0x00 0x00
     private static let headerSize = 512
     private static let entryRecordSize = 44
-    private static let scanRootFieldOffset = 84
-    private static let scanRootFieldSize = 256
 
     /// Overrides the storage directory (tests only — so a test run never
     /// reads/writes/corrupts the real `~/Library/Application Support/FindFast`
@@ -92,7 +92,11 @@ public enum IndexFile {
 
     // MARK: - Save
 
-    public static func save(entries: [FileEntry], scanRoot: String, savedEventID: UInt64 = 0) throws {
+    public static func save(entries: [FileEntry], scanRoot: String, savedEventID: UInt64 = FSEventsGetCurrentEventId()) throws {
+        let rootBytes = Array(scanRoot.utf8)
+        guard !rootBytes.isEmpty, rootBytes.count <= Int(UInt32.max), entries.count <= Int(UInt32.max) else {
+            throw IndexFileError.corrupted("unsupported root or entry count")
+        }
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
         // Intern parent paths.
@@ -112,12 +116,6 @@ public enum IndexFile {
         }
 
         // Name data blob + per-entry offset/length.
-        //
-        // `nameLengths` below is clamped to UInt16.max, but macOS's NAME_MAX
-        // (255 bytes) makes that unreachable in practice — a defensive clamp
-        // only, not a real truncation path (it would otherwise desync from
-        // the full byte count appended to `nameBlob`, but that can't happen
-        // on this filesystem).
         var nameBlob = [UInt8]()
         nameBlob.reserveCapacity(entries.count * 24)
         var nameOffsets = [UInt32]()
@@ -126,6 +124,10 @@ public enum IndexFile {
         nameLengths.reserveCapacity(entries.count)
         for e in entries {
             let bytes = Array(e.name.utf8)
+            guard !bytes.isEmpty, bytes.count <= Int(UInt16.max),
+                  nameBlob.count + bytes.count <= Int(UInt32.max), e.size <= Int64.max else {
+                throw IndexFileError.corrupted("unsupported file record")
+            }
             nameOffsets.append(UInt32(nameBlob.count))
             nameLengths.append(UInt16(min(bytes.count, Int(UInt16.max))))
             nameBlob.append(contentsOf: bytes)
@@ -135,11 +137,12 @@ public enum IndexFile {
         var parentTable = [UInt8]()
         for p in parentPaths {
             let bytes = Array(p.utf8)
-            appendU16LE(UInt16(min(bytes.count, Int(UInt16.max))), to: &parentTable)
+            guard bytes.count <= Int(UInt16.max) else { throw IndexFileError.corrupted("parent path too long") }
+            appendU16LE(UInt16(bytes.count), to: &parentTable)
             parentTable.append(contentsOf: bytes)
         }
 
-        let entryBlockOffset = UInt64(headerSize)
+        let entryBlockOffset = UInt64(headerSize + rootBytes.count)
         let parentTableOffset = entryBlockOffset + UInt64(entries.count * entryRecordSize)
         let nameDataOffset = parentTableOffset + UInt64(parentTable.count)
         let nameDataLength = UInt64(nameBlob.count)
@@ -167,9 +170,7 @@ public enum IndexFile {
         setU64LE(savedEventID, in: &header, at: 52)
         setI64LE(Int64(Date().timeIntervalSince1970), in: &header, at: 60)
         setBytes(volumeUUIDBytes, in: &header, at: 68)
-        let rootBytes = Array(scanRoot.utf8.prefix(scanRootFieldSize - 1))
-        setBytes(rootBytes, in: &header, at: scanRootFieldOffset)
-        // remaining header bytes (version marker tail, reserved) stay zero
+        setU32LE(UInt32(rootBytes.count), in: &header, at: 84)
 
         // Entry block.
         var entryBlock = [UInt8]()
@@ -187,8 +188,9 @@ public enum IndexFile {
         }
 
         // Assemble and write atomically: temp file + fsync + rename.
-        var fileData = Data(capacity: headerSize + entryBlock.count + parentTable.count + nameBlob.count)
+        var fileData = Data(capacity: headerSize + rootBytes.count + entryBlock.count + parentTable.count + nameBlob.count)
         fileData.append(contentsOf: header)
+        fileData.append(contentsOf: rootBytes)
         fileData.append(contentsOf: entryBlock)
         fileData.append(contentsOf: parentTable)
         fileData.append(contentsOf: nameBlob)
@@ -206,6 +208,10 @@ public enum IndexFile {
     // MARK: - Load
 
     public static func load(expecting scanRoot: String) throws -> [FileEntry] {
+        try loadSnapshot(expecting: scanRoot).entries
+    }
+
+    static func loadSnapshot(expecting scanRoot: String) throws -> (entries: [FileEntry], eventID: UInt64) {
         guard FileManager.default.fileExists(atPath: indexURL.path) else {
             throw IndexFileError.notFound
         }
@@ -214,7 +220,7 @@ public enum IndexFile {
             throw IndexFileError.corrupted("file shorter than header (\(data.count) bytes)")
         }
 
-        return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> [FileEntry] in
+        return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> ([FileEntry], UInt64) in
             let headerBytes = Array(raw[0..<8])
             guard headerBytes == magic else {
                 throw IndexFileError.corrupted("magic bytes mismatch")
@@ -225,10 +231,23 @@ public enum IndexFile {
             }
             let entryCount = Int(readU32LE(raw, at: 12))
             let parentCount = Int(readU32LE(raw, at: 16))
-            let entryBlockOffset = Int(readU64LE(raw, at: 20))
-            let parentTableOffset = Int(readU64LE(raw, at: 28))
-            let nameDataOffset = Int(readU64LE(raw, at: 36))
-            let nameDataLength = Int(readU64LE(raw, at: 44))
+            // Validate against the actual byte count before conversions or allocation.
+            let rootLength = Int(readU32LE(raw, at: 84))
+            let entryBlockOffset = headerSize + rootLength
+            let parentTableOffset = entryBlockOffset + entryCount * entryRecordSize
+            guard rootLength > 0, parentCount <= entryCount,
+                  readU64LE(raw, at: 20) == UInt64(entryBlockOffset),
+                  readU64LE(raw, at: 28) == UInt64(parentTableOffset),
+                  let nameDataOffset = Int(exactly: readU64LE(raw, at: 36)),
+                  nameDataOffset >= parentTableOffset + parentCount * 2,
+                  nameDataOffset <= raw.count,
+                  readU64LE(raw, at: 44) == UInt64(raw.count - nameDataOffset),
+                  raw.count - nameDataOffset <= Int(UInt32.max) else {
+                throw IndexFileError.corrupted("invalid block layout")
+            }
+            guard String(bytes: raw[headerSize..<entryBlockOffset], encoding: .utf8) == scanRoot else {
+                throw IndexFileError.rootMismatch
+            }
 
             // If the current volume's UUID lookup fails (all-zero
             // `currentVolumeUUIDBytes`), this check is skipped entirely
@@ -243,49 +262,35 @@ public enum IndexFile {
                 throw IndexFileError.volumeMismatch
             }
 
-            let rootBytes = Array(raw[scanRootFieldOffset..<(scanRootFieldOffset + scanRootFieldSize)])
-            let nulIndex = rootBytes.firstIndex(of: 0) ?? rootBytes.count
-            let storedRoot = String(decoding: rootBytes[0..<nulIndex], as: UTF8.self)
-            guard storedRoot == scanRoot else {
-                throw IndexFileError.rootMismatch
-            }
-
-            guard data.count >= nameDataOffset + nameDataLength else {
-                throw IndexFileError.corrupted("file truncated before name data end")
-            }
-
             // Parent path table.
             var parentPaths: [String] = []
             parentPaths.reserveCapacity(parentCount)
             var cursor = parentTableOffset
             for _ in 0..<parentCount {
-                guard cursor + 2 <= raw.count else {
+                guard cursor + 2 <= nameDataOffset else {
                     throw IndexFileError.corrupted("parent table truncated")
                 }
                 let len = Int(readU16LE(raw, at: cursor))
                 cursor += 2
-                guard cursor + len <= raw.count else {
+                guard cursor + len <= nameDataOffset else {
                     throw IndexFileError.corrupted("parent path entry truncated")
                 }
-                let bytes = Array(raw[cursor..<(cursor + len)])
-                // No re-normalization here: the UTF-8 bytes are a faithful
-                // round trip of whatever was saved, and everything that ever
-                // reaches IndexFile.save(entries:) already passed through
-                // ScannerWorker's NFC normalization at the true source
-                // boundary (APFS hands back decomposed/NFD Hangul). A
-                // redundant per-entry `.precomposedStringWithCanonicalMapping`
-                // here measured as a meaningful chunk of load() time at
-                // ~100K entries for zero behavioral benefit.
-                parentPaths.append(String(decoding: bytes, as: UTF8.self))
+                guard let path = String(bytes: raw[cursor..<(cursor + len)], encoding: .utf8),
+                      Scanner.contains(path, in: scanRoot), !path.utf8.contains(0),
+                      !path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) else {
+                    throw IndexFileError.corrupted("invalid parent path")
+                }
+                parentPaths.append(path)
                 cursor += len
             }
-            guard cursor <= nameDataOffset else {
+            guard cursor == nameDataOffset else {
                 throw IndexFileError.corrupted("parent table overruns name data region")
             }
 
             // Entry block.
             var result: [FileEntry] = []
             result.reserveCapacity(entryCount)
+            var nextName = nameDataOffset
             for i in 0..<entryCount {
                 let base = entryBlockOffset + i * entryRecordSize
                 guard base + entryRecordSize <= raw.count else {
@@ -304,11 +309,16 @@ public enum IndexFile {
                     throw IndexFileError.corrupted("parent index out of range at entry \(i)")
                 }
                 let nameStart = nameDataOffset + nameOffset
-                guard nameStart + nameLength <= raw.count else {
+                guard nameStart == nextName, nameLength > 0, nameStart + nameLength <= raw.count,
+                      raw[base + 42] <= 1, size <= Int64.max else {
                     throw IndexFileError.corrupted("name bytes out of range at entry \(i)")
                 }
-                let nameBytes = Array(raw[nameStart..<(nameStart + nameLength)])
-                let name = String(decoding: nameBytes, as: UTF8.self) // see NFC note above
+                nextName += nameLength
+                let bytes = raw[nameStart..<nextName]
+                guard !bytes.contains(0), !bytes.contains(47),
+                      let name = String(bytes: bytes, encoding: .utf8), name != ".", name != ".." else {
+                    throw IndexFileError.corrupted("invalid filename")
+                }
 
                 result.append(FileEntry(
                     name: name,
@@ -320,7 +330,8 @@ public enum IndexFile {
                     fileID: fileID
                 ))
             }
-            return result
+            guard nextName == raw.count else { throw IndexFileError.corrupted("unused name data") }
+            return (result, readU64LE(raw, at: 52))
         }
     }
 }

@@ -13,6 +13,15 @@ struct ContentView: View {
             searchRow
             Divider()
             statusRow
+            if let warning = viewModel.warning {
+                HStack {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button("닫기") { viewModel.warning = nil }.buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 6)
+            }
             resultsArea
         }
         .frame(minWidth: 720, minHeight: 540)
@@ -46,9 +55,10 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Choose a folder to scan")
+            .help("검색 폴더 선택")
             .disabled(viewModel.isIndexing)
-            TextField("Root path to index", text: $viewModel.rootPath)
+            TextField("검색할 폴더 경로", text: $viewModel.rootPath)
+                .disabled(viewModel.isIndexing)
                 .textFieldStyle(.plain)
                 .font(.system(size: 11))
                 .onSubmit {
@@ -62,7 +72,7 @@ struct ContentView: View {
                 viewModel.rebuildIndex()
             } label: {
                 Label(
-                    viewModel.isIndexing ? "Indexing…" : "Rescan", systemImage: "arrow.clockwise"
+                    viewModel.isIndexing ? "스캔 중…" : "다시 스캔", systemImage: "arrow.clockwise"
                 )
                 .font(.system(size: 11))
             }
@@ -108,7 +118,6 @@ struct ContentView: View {
             } else if !viewModel.queryText.isEmpty {
                 Button {
                     viewModel.queryText = ""
-                    viewModel.queryChanged()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -133,9 +142,14 @@ struct ContentView: View {
     private var statusRow: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(viewModel.isIndexing ? Color.orange : Color.green)
+                .fill(viewModel.watching ? Color.green : Color.orange)
                 .frame(width: 6, height: 6)
                 .animation(.easeInOut(duration: 0.25), value: viewModel.isIndexing)
+            Text(viewModel.isIndexing ? "준비 중" : (viewModel.watching ? "감시 중" : "감시 중지"))
+                .font(.caption)
+            if viewModel.skipped > 0 {
+                Text("누락 폴더 \(viewModel.skipped)개").font(.caption).foregroundStyle(.orange)
+            }
             Text(viewModel.statusText)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -172,7 +186,7 @@ struct ContentView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 32))
                     .foregroundStyle(.tertiary)
-                Text("No results")
+                Text("검색 결과가 없습니다")
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -182,14 +196,13 @@ struct ContentView: View {
                 ResultRow(result: result)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: result.path))
+                        viewModel.open(result)
                     }
                     .contextMenu {
-                        Button("Reveal in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting(
-                                [URL(fileURLWithPath: result.path)])
+                        Button("Finder에서 보기") {
+                            viewModel.open(result, reveal: true)
                         }
-                        Button("Copy Path") {
+                        Button("경로 복사") {
                             let pasteboard = NSPasteboard.general
                             pasteboard.clearContents()
                             pasteboard.setString(result.path, forType: .string)
@@ -205,6 +218,20 @@ struct ContentView: View {
 private struct ResultRow: View {
     let result: SearchResult
     @State private var isHovered = false
+
+    private static let icons: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    private var icon: NSImage {
+        let key = "\(result.mtime):\(result.path)" as NSString
+        if let image = Self.icons.object(forKey: key) { return image }
+        let image = NSWorkspace.shared.icon(forFile: result.path)
+        Self.icons.setObject(image, forKey: key)
+        return image
+    }
 
     private static let relativeDateFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
@@ -224,7 +251,7 @@ private struct ResultRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: result.path))
+            Image(nsImage: icon)
                 .resizable()
                 .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {

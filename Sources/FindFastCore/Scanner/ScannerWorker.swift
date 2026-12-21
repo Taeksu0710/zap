@@ -9,6 +9,7 @@ import CFFBulk
 /// to zero while there is still unprocessed work in flight.
 final class DirectoryQueue: @unchecked Sendable {
     private var items: [String]
+    private var head = 0
     private var pending: Int
     private let lock = NSCondition()
 
@@ -20,14 +21,20 @@ final class DirectoryQueue: @unchecked Sendable {
     func pop() -> String? {
         lock.lock()
         defer { lock.unlock() }
-        while items.isEmpty {
+        while head == items.count {
             if pending == 0 {
                 lock.broadcast()
                 return nil
             }
             lock.wait()
         }
-        return items.removeFirst()
+        let next = items[head]
+        head += 1
+        if head >= 1024 && head >= items.count / 2 {
+            items.removeFirst(head)
+            head = 0
+        }
+        return next
     }
 
     /// Call after fully processing a directory popped via `pop()`, passing
@@ -64,10 +71,10 @@ private func ffTrampoline(
 
 enum ScannerWorker {
     /// Scans the immediate children of a single directory, invoking `handler`
-    /// for each entry found. Silently returns if the directory cannot be
+    /// for each entry found. Returns errno if the directory cannot be
     /// opened (permission denied, race with deletion, etc.) — scan failures
     /// on individual directories should not abort the whole tree walk.
-    static func scanOneDirectory(_ path: String, handler: @escaping (FileEntry) -> Void) {
+    static func scanOneDirectory(_ path: String, handler: @escaping (FileEntry) -> Void) -> Int32 {
         let box = ScanCallbackBox { entriesPtr, count in
             for i in 0..<Int(count) {
                 let raw = entriesPtr[i]
@@ -93,8 +100,8 @@ enum ScannerWorker {
         }
         let boxPtr = Unmanaged.passRetained(box).toOpaque()
         defer { Unmanaged<ScanCallbackBox>.fromOpaque(boxPtr).release() }
-        _ = path.withCString { cpath in
-            ff_scan_dir(cpath, ffTrampoline, boxPtr)
+        return path.withCString { cpath in
+            ff_scan_dir(cpath, ffTrampoline, boxPtr) == 0 ? 0 : errno
         }
     }
 }

@@ -10,15 +10,22 @@ public struct CLIArguments: Equatable {
     public static func parse(_ arguments: [String], defaultRoot: String) -> CLIArguments {
         var searchTerm: String?
         var rootPath = defaultRoot
+        let flags = ["-s", "--search", "-p", "--path"]
         var i = 1
         while i < arguments.count {
             switch arguments[i] {
             case "-s", "--search":
                 i += 1
-                if i < arguments.count { searchTerm = arguments[i] }
+                guard i < arguments.count, !flags.contains(arguments[i]), !arguments[i].isEmpty else {
+                    return CLIArguments(searchTerm: nil, rootPath: defaultRoot)
+                }
+                searchTerm = arguments[i]
             case "-p", "--path":
                 i += 1
-                if i < arguments.count { rootPath = arguments[i] }
+                guard i < arguments.count, !flags.contains(arguments[i]), !arguments[i].isEmpty else {
+                    return CLIArguments(searchTerm: nil, rootPath: defaultRoot)
+                }
+                rootPath = arguments[i]
             default:
                 break
             }

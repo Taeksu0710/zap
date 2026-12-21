@@ -47,8 +47,7 @@ enum TrigramIndex {
     /// names — allocating a fresh `Set<UInt32>` per name (as `trigrams(of:)`
     /// does) measured as the dominant cost of `IndexBuilder.build(from:)`.
     /// A posting list containing the same entry index twice for a repeated
-    /// trigram is harmless: candidate selection only ever intersects these
-    /// lists into a `Set`, which silently absorbs the duplicate.
+    /// trigram is harmless: search skips adjacent duplicates in the selected posting list.
     @inline(__always)
     static func forEachTrigram(of scalars: [Unicode.Scalar], _ body: (UInt32) -> Void) {
         guard scalars.count >= 3 else { return }

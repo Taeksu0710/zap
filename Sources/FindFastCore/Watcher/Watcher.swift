@@ -1,149 +1,120 @@
 import Foundation
 import CoreServices
 
-/// Bridges the FSEvents C callback into a Swift closure via a retained
-/// context box — the same `Unmanaged` pattern `ScannerWorker.swift` uses for
-/// the `getattrlistbulk` callback, since C function pointers can't capture
-/// Swift closures directly.
-private final class WatcherCallbackBox {
-    let handler: (Set<String>) -> Void
-    init(_ handler: @escaping (Set<String>) -> Void) {
-        self.handler = handler
+struct Changes: Sendable {
+    var dirs = Set<String>()
+    var eventID: UInt64 = 0
+    var historyDone = false
+
+    mutating func merge(_ other: Changes) {
+        dirs.formUnion(other.dirs)
+        eventID = max(eventID, other.eventID)
+        historyDone = historyDone || other.historyDone
     }
 }
 
-/// Top-level `@convention(c)` trampoline required by `FSEventStreamCreate`.
-/// Verified against a standalone spike before integration: `eventPaths` binds
-/// as `UnsafeMutablePointer<CChar>` per-path (not `UnsafePointer<CChar>?`) when
-/// `kFSEventStreamCreateFlagUseCFTypes` is NOT set, which is the flag
-/// configuration `Watcher.start` uses below.
-private func fseventsTrampoline(
-    _ stream: ConstFSEventStreamRef,
-    _ clientInfo: UnsafeMutableRawPointer?,
-    _ numEvents: Int,
-    _ eventPaths: UnsafeMutableRawPointer,
-    _ eventFlags: UnsafePointer<FSEventStreamEventFlags>,
-    _ eventIds: UnsafePointer<FSEventStreamEventId>
+// The stream retains its context until all outstanding callbacks finish.
+private final class Callback {
+    let root: String
+    let receive: (Changes) -> Void
+
+    init(root: String, receive: @escaping (Changes) -> Void) {
+        self.root = root
+        self.receive = receive
+    }
+}
+
+private func deliver(
+    _ stream: ConstFSEventStreamRef, _ info: UnsafeMutableRawPointer?, _ count: Int,
+    _ paths: UnsafeMutableRawPointer, _ flags: UnsafePointer<FSEventStreamEventFlags>,
+    _ ids: UnsafePointer<FSEventStreamEventId>
 ) {
-    guard let clientInfo else { return }
-    let box = Unmanaged<WatcherCallbackBox>.fromOpaque(clientInfo).takeUnretainedValue()
-
-    let pathsPtr = eventPaths.bindMemory(to: UnsafeMutablePointer<CChar>.self, capacity: numEvents)
-    var dirtyDirs = Set<String>()
-
-    for i in 0..<numEvents {
-        let flags = eventFlags[i]
-        // NFC-normalize immediately: APFS/FSEvents can hand back
-        // decomposed (NFD) Hangul just like getattrlistbulk does (see
-        // ScannerWorker.swift) — without this, prefix-matching a dirty path
-        // against `liveEntries.parentPath` (which IS NFC, since Scanner
-        // normalizes at the source) would silently fail for any changed
-        // file/directory with a Korean name.
-        let path = String(cString: pathsPtr[i]).precomposedStringWithCanonicalMapping
-
-        if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
-            // Coalescing overflow: the daemon couldn't keep up with the
-            // volume of changes under `path`. Treat the whole subtree as
-            // dirty; handleDirtyPaths' recursive Scanner.scan(root:) rescan
-            // is the correct response regardless of what actually changed.
-            dirtyDirs.insert(path)
-        } else if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged) != 0 {
-            // The watched root itself moved/was deleted/was recreated.
-            dirtyDirs.insert(path)
-        } else if flags
-            & FSEventStreamEventFlags(kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) != 0 {
-            // A volume was mounted/unmounted at `path`. Dirty it so
-            // handleDirtyPaths either drops now-gone entries (unmount) or
-            // rescans the newly-available content (mount).
-            dirtyDirs.insert(path)
-        } else if flags
-            & FSEventStreamEventFlags(
-                kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
-                    | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified
-            ) != 0 {
-            // File-level event (kFSEventStreamCreateFlagFileEvents is set):
-            // `path` is the changed item itself. Re-index its *parent*
-            // directory — Scanner.scan(root:) enumerates a directory's
-            // children, it doesn't take a single file path. If the item
-            // itself is a directory that was created, also mark it dirty
-            // directly so its own (possibly pre-existing) children get
-            // picked up by the recursive scan.
-            let parent = (path as NSString).deletingLastPathComponent
-            dirtyDirs.insert(parent)
-            if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0,
-                flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated) != 0 {
-                dirtyDirs.insert(path)
-            }
+    guard let info else { return }
+    let callback = Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue()
+    let pointers = paths.assumingMemoryBound(to: UnsafeMutablePointer<CChar>.self)
+    var batch = Changes()
+    for i in 0..<count {
+        let flag = Int(flags[i])
+        if flag & kFSEventStreamEventFlagHistoryDone != 0 {
+            batch.historyDone = true
+            continue
+        }
+        batch.eventID = max(batch.eventID, ids[i])
+        if flag & (kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
+                   kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged) != 0 {
+            batch.dirs.insert(callback.root)
+            continue
+        }
+        let path = String(cString: pointers[i]).precomposedStringWithCanonicalMapping
+        if path == callback.root || flag & (kFSEventStreamEventFlagMustScanSubDirs |
+            kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) != 0 {
+            batch.dirs.insert(path)
+        } else {
+            // Recursive enumeration of the parent also picks up moved subtrees.
+            batch.dirs.insert((path as NSString).deletingLastPathComponent)
         }
     }
-
-    if !dirtyDirs.isEmpty {
-        box.handler(dirtyDirs)
-    }
+    callback.receive(batch)
 }
 
-/// Thin wrapper around an `FSEventStreamRef`. Not an actor — it's owned by
-/// and only ever called from `IndexStore`'s actor context (`start`/`stop`),
-/// while the FSEvents callback itself fires on `queue` and only touches the
-/// retained `WatcherCallbackBox`, never `Watcher`'s own stored properties.
-final class Watcher: @unchecked Sendable {
-    // "findfast" is a legacy identifier predating the "Zap" rebrand, kept
-    // for consistency with the other legacy identifiers (see
-    // SearchViewModel.rootPathDefaultsKey) — this one is diagnostic-only
-    // (Instruments/crash reports), so there's no migration cost either way.
+final class Watcher {
     private let queue = DispatchQueue(label: "net.youngsam.findfast.watcher", qos: .utility)
     private var stream: FSEventStreamRef?
-    private var boxPtr: UnsafeMutableRawPointer?
 
-    /// Starts watching `paths` for changes. `handler` is called (on an
-    /// arbitrary background queue — hop back to the actor yourself) with the
-    /// set of directories that need re-indexing.
-    func start(paths: [String], handler: @escaping (Set<String>) -> Void) {
-        stop() // idempotent: replace any existing stream
-
-        let box = WatcherCallbackBox(handler)
-        let ptr = Unmanaged.passRetained(box).toOpaque()
-        self.boxPtr = ptr
-
-        var context = FSEventStreamContext(version: 0, info: ptr, retain: nil, release: nil, copyDescription: nil)
-        let cfPaths = paths as CFArray
-
-        guard
-            let newStream = FSEventStreamCreate(
-                nil,
-                fseventsTrampoline,
-                &context,
-                cfPaths,
-                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-                1.5, // seconds; FSEvents' own coalescing window (see Watcher design notes)
-                FSEventStreamCreateFlags(
-                    kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)
-            )
-        else {
-            Unmanaged<WatcherCallbackBox>.fromOpaque(ptr).release()
-            self.boxPtr = nil
-            return
+    func start(root: String, since: UInt64, receive: @escaping (Changes) -> Void) -> Bool {
+        stop()
+        let box = Callback(root: root, receive: receive)
+        var context = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
+            retain: { ptr in
+                if let ptr { _ = Unmanaged<Callback>.fromOpaque(ptr).retain() }
+                return ptr
+            },
+            release: { ptr in
+                if let ptr { Unmanaged<Callback>.fromOpaque(ptr).release() }
+            }, copyDescription: nil)
+        let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot
+        let created = withExtendedLifetime(box) {
+            FSEventStreamCreate(nil, deliver, &context, [root] as CFArray,
+                since == 0 ? UInt64.max : since, 0.5, FSEventStreamCreateFlags(flags))
         }
+        guard let created else { return false }
+        FSEventStreamSetDispatchQueue(created, queue)
+        guard FSEventStreamStart(created) else {
+            FSEventStreamInvalidate(created)
+            FSEventStreamRelease(created)
+            return false
+        }
+        stream = created
+        return true
+    }
 
-        self.stream = newStream
-        FSEventStreamSetDispatchQueue(newStream, queue)
-        FSEventStreamStart(newStream)
+    // Called on a background dispatch queue. Wait for the history boundary
+    // before returning cached results, including for a one-shot CLI search.
+    static func replay(root: String, since: UInt64) -> Changes? {
+        let now = FSEventsGetCurrentEventId()
+        guard since > 0, since <= now else { return nil }
+        if since == now { return Changes(eventID: since) }
+        let watcher = Watcher()
+        let done = DispatchSemaphore(value: 0)
+        var history = Changes(eventID: since)
+        guard watcher.start(root: root, since: since, receive: { batch in
+            guard !history.historyDone else { return }
+            history.merge(batch)
+            if history.historyDone { done.signal() }
+        }) else { return nil }
+        defer { watcher.stop() }
+        guard done.wait(timeout: .now() + 3) == .success else { return nil }
+        return watcher.queue.sync { history }
     }
 
     func stop() {
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
-        stream = nil
-        if let boxPtr {
-            Unmanaged<WatcherCallbackBox>.fromOpaque(boxPtr).release()
-        }
-        boxPtr = nil
+        guard let stream else { return }
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        self.stream = nil
     }
 
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 }

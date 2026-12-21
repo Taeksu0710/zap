@@ -29,4 +29,22 @@ public enum HangulDecomposer {
         }
         return result
     }
+
+    // Single initials and adjacent pairs. Reset across text so that ㄴaㄴ
+    // does not generate a posting for ㄴㄴ.
+    static func indexKeys(_ text: String) -> [UInt64] {
+        var keys: [UInt64] = []
+        var previous: UInt64 = 0
+        for scalar in text.unicodeScalars {
+            let current = UInt64(scalar.value)
+            guard (0x3131...0x314E).contains(current) else { previous = 0; continue }
+            if !keys.contains(current) { keys.append(current) }
+            if previous != 0 {
+                let pair = previous << 32 | current
+                if !keys.contains(pair) { keys.append(pair) }
+            }
+            previous = current
+        }
+        return keys
+    }
 }

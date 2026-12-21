@@ -1,104 +1,119 @@
-import Foundation
+import AppKit
 import FindFastCore
 
 @MainActor
 final class SearchViewModel: ObservableObject {
-    // "findfast" here is a legacy identifier predating the "Zap" rebrand —
-    // left as-is deliberately. UserDefaults keys are permanent once written;
-    // renaming this would silently lose every existing user's saved root
-    // path (falls back to NSHomeDirectory(), triggering a surprise rescan)
-    // for a purely cosmetic gain.
     private static let rootPathDefaultsKey = "net.youngsam.findfast.rootPath"
-
     @Published var rootPath: String
-    @Published var queryText: String = ""
+    @Published var queryText = ""
     @Published var sortOrder: SearchSortOrder = .modified {
         didSet {
             guard oldValue != sortOrder else { return }
-            switch sortOrder {
-            case .relevance, .name: sortAscending = true
-            case .modified, .created: sortAscending = false
+            sortAscending = sortOrder == .name || sortOrder == .relevance
+        }
+    }
+    @Published var sortAscending = false
+    @Published var results: [SearchResult] = []
+    @Published var statusText = "인덱스 준비 중"
+    @Published var warning: String?
+    @Published var isIndexing = false
+    @Published var watching = false
+    @Published var skipped = 0
+
+    private let defaults: UserDefaults
+    private let store = IndexStore()
+    private var count = 0
+    private var searchTask: Task<Void, Never>?
+    private var observation: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        rootPath = defaults.string(forKey: Self.rootPathDefaultsKey) ?? NSHomeDirectory()
+        observation = Task { [weak self, updates = store.updates] in
+            for await update in updates {
+                guard let self else { break }
+                switch update {
+                case .progress(let total):
+                    if isIndexing { statusText = "\(total.formatted())개 확인 중…" }
+                case .changed(let total, let omitted):
+                    guard !isIndexing else { continue }
+                    count = total
+                    skipped = omitted
+                    queryChanged()
+                case .warning(let reason):
+                    warning = reason
+                    watching = await store.isWatching
+                }
             }
         }
     }
-    @Published var sortAscending: Bool = false
-    @Published var results: [SearchResult] = []
-    @Published var statusText: String = "Not indexed yet"
-    @Published var isIndexing: Bool = false
 
-    private let store = IndexStore()
-    private var searchTask: Task<Void, Never>?
-
-    init() {
-        // Remember the last root across launches — without this, the field
-        // resets to the hardcoded default every time, so switching to a new
-        // folder "doesn't stick" and looks like it forces a rescan on every
-        // single launch even after it's already been indexed once.
-        //
-        // Default to the whole home directory, not some narrow demo path:
-        // the point of this app is "scan once, then it just works" without
-        // the user having to think about paths at all.
-        self.rootPath = UserDefaults.standard.string(forKey: Self.rootPathDefaultsKey)
-            ?? NSHomeDirectory()
+    deinit {
+        observation?.cancel()
+        searchTask?.cancel()
     }
 
-    /// Called on first appearance, and whenever the user submits a new root
-    /// path: loads a previously persisted index for `rootPath` if one
-    /// exists (near-instant), or does a full scan and persists it. Either
-    /// way, re-scanning the SAME root later (including across app restarts)
-    /// is a cache load, not a full rescan.
-    func loadAndWatch() {
-        guard !isIndexing else { return }
-        UserDefaults.standard.set(rootPath, forKey: Self.rootPathDefaultsKey)
-        isIndexing = true
-        statusText = "Loading index for \(rootPath)…"
-        Task {
-            let start = Date()
-            let count = await store.loadOrBuild(root: rootPath)
-            let duration = Date().timeIntervalSince(start)
-            statusText = "Ready: \(count) entries (\(String(format: "%.2f", duration))s)"
-            isIndexing = false
-            await store.startWatching(root: rootPath)
-            runSearch()
-        }
-    }
+    func loadAndWatch() { load(rescan: false) }
+    func rebuildIndex() { load(rescan: true) }
 
-    /// Called from the "Scan" button: always does a full re-scan (ignoring
-    /// any persisted cache) and re-saves it.
-    func rebuildIndex() {
+    private func load(rescan: Bool) {
         guard !isIndexing else { return }
-        UserDefaults.standard.set(rootPath, forKey: Self.rootPathDefaultsKey)
+        let selected = rootPath
+        searchTask?.cancel()
         isIndexing = true
-        statusText = "Indexing \(rootPath)…"
+        watching = false
+        warning = nil
+        statusText = rescan ? "폴더 스캔 중…" : "인덱스 불러오는 중…"
         Task {
-            let start = Date()
-            let count = await store.build(root: rootPath)
-            await store.saveIndex()
-            let duration = Date().timeIntervalSince(start)
-            statusText = "Indexed \(count) entries in \(String(format: "%.2f", duration))s"
+            let total = rescan ? await store.build(root: selected) : await store.loadOrBuild(root: selected)
+            if let error = await store.lastError {
+                warning = error
+                watching = await store.isWatching
+                if let previous = await store.currentRoot { rootPath = previous }
+            } else {
+                if rescan { await store.saveIndex() }
+                count = total
+                skipped = await store.skippedCount
+                rootPath = await store.currentRoot ?? selected
+                defaults.set(rootPath, forKey: Self.rootPathDefaultsKey)
+                watching = await store.startWatching()
+                if !watching { warning = "실시간 감시를 시작할 수 없습니다. 변경 후 다시 스캔하세요." }
+            }
             isIndexing = false
-            await store.startWatching(root: rootPath)
-            runSearch()
+            queryChanged()
         }
     }
 
     func queryChanged() {
-        runSearch()
+        searchTask?.cancel()
+        guard !isIndexing else { return }
+        let parsed = QueryParser.parse(queryText)
+        let order = sortOrder, ascending = sortAscending
+        searchTask = Task { [weak self, store] in
+            guard !Task.isCancelled else { return }
+            let start = Date()
+            let found = await store.search(parsed, limit: 501, sortOrder: order, ascending: ascending)
+            guard !Task.isCancelled, let self else { return }
+            let elapsed = String(format: "%.2f", Date().timeIntervalSince(start) * 1000)
+            results = Array(found.prefix(500))
+            if parsed.raw.isEmpty && parsed.extensionFilter.isEmpty {
+                statusText = "전체 \(count.formatted())개 · \(results.count)개 표시"
+            } else {
+                statusText = (found.count > 500 ? "상위 500개 표시" : "검색 결과 \(found.count)개") + " · \(elapsed)ms"
+            }
+        }
     }
 
-    private func runSearch() {
-        searchTask?.cancel()
-        let text = queryText
-        searchTask = Task {
-            let parsed = QueryParser.parse(text)
-            let start = Date()
-            let found = await store.search(parsed, limit: 500, sortOrder: sortOrder, ascending: sortAscending)
-            guard !Task.isCancelled else { return }
-            let elapsedMs = Date().timeIntervalSince(start) * 1000
-            self.results = found
-            if !text.isEmpty {
-                self.statusText = "\(found.count) results in \(String(format: "%.2f", elapsedMs))ms"
-            }
+    func open(_ result: SearchResult, reveal: Bool = false) {
+        let url = URL(fileURLWithPath: result.path)
+        guard FileManager.default.fileExists(atPath: result.path) else {
+            warning = "파일을 찾을 수 없습니다. \(result.name)"
+            return
+        }
+        if reveal {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else if !NSWorkspace.shared.open(url) {
+            warning = "파일을 열 수 없습니다. \(result.name)"
         }
     }
 }

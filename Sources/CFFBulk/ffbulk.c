@@ -25,7 +25,7 @@ static inline uint64_t ff_read_u64(const uint8_t *p) {
 }
 
 int ff_scan_dir(const char *path, ff_entry_callback callback, void *context) {
-    int fd = open(path, O_RDONLY, 0);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
@@ -132,7 +132,9 @@ int ff_scan_dir(const char *path, ff_entry_callback callback, void *context) {
         }
     }
 
+    int saved_errno = errno;
     free(buf);
     close(fd);
+    errno = saved_errno;
     return rc;
 }

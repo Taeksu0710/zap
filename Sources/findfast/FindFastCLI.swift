@@ -11,7 +11,7 @@ struct FindFastCLI {
         let args = CLIArguments.parse(CommandLine.arguments, defaultRoot: NSHomeDirectory())
 
         guard let term = args.searchTerm else {
-            print("usage: findfast -s <term> [-p <root>]")
+            stderrPrint("usage: findfast -s <term> [-p <root>]")
             exit(1)
         }
         let rootPath = args.rootPath
@@ -20,6 +20,13 @@ struct FindFastCLI {
 
         let buildStart = Date()
         let count = await store.loadOrBuild(root: rootPath)
+        if let error = await store.lastError {
+            stderrPrint(error)
+            exit(2)
+        }
+        if let error = await store.saveError { stderrPrint(error) }
+        let skipped = await store.skippedCount
+        if skipped > 0 { stderrPrint("읽지 못한 폴더 \(skipped)개 · 인덱스 저장 생략") }
         let buildDuration = Date().timeIntervalSince(buildStart)
         stderrPrint("indexed \(count) entries from \(rootPath) in \(String(format: "%.2f", buildDuration))s")
 
